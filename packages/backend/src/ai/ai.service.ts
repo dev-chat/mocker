@@ -33,7 +33,6 @@ import type {
   ResponseOutputRefusal,
 } from 'openai/resources/responses/responses';
 import { ResilientOpenAIClient } from '../lib/resilientOpenAIClient';
-import type { OpenAIClientLike } from '../lib/resilientOpenAIClient';
 import type { Part } from '@google/genai';
 import { GoogleGenAI } from '@google/genai';
 import { extractParticipantSlackIds } from './helpers/extractParticipantSlackIds';
@@ -88,25 +87,6 @@ const extractAndParseOpenAiResponse = (response: OpenAI.Responses.Response): str
   return outputText?.trim();
 };
 
-const ensureSentenceCaseAndPunctuation = (text: string): string => {
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return trimmed;
-  }
-
-  const firstLetterIndex = trimmed.search(/\p{L}/u);
-  const capitalized =
-    firstLetterIndex >= 0
-      ? `${trimmed.slice(0, firstLetterIndex)}${trimmed[firstLetterIndex].toUpperCase()}${trimmed.slice(firstLetterIndex + 1)}`
-      : trimmed;
-
-  if (/[.!?]$/.test(capitalized)) {
-    return capitalized;
-  }
-
-  return `${capitalized}.`;
-};
-
 const DEFAULT_IMAGE_DIR = path.join('/tmp', 'mocker-images');
 const execFileAsync = promisify(execFile);
 const RELEASE_METADATA_PATHS = [
@@ -130,7 +110,7 @@ const normalizeReleaseSha = (value?: string): string | null => {
 
 export class AIService {
   redis = new AIPersistenceService();
-  openAi: OpenAIClientLike = new ResilientOpenAIClient(
+  openAi = new ResilientOpenAIClient(
     new OpenAI({
       apiKey: process.env.OPENAI_API_KEY,
     }),
@@ -525,7 +505,13 @@ export class AIService {
       });
   }
 
-  public async participate(teamId: string, channelId: string, taggedMessage: string, userId?: string): Promise<void> {
+  public async participate(
+    teamId: string,
+    channelId: string,
+    taggedMessage: string,
+    userId: string,
+    threadTs: string,
+  ): Promise<void> {
     this.aiServiceLogger.info('Starting Moonbeam participation flow', {
       teamId,
       channelId,
@@ -533,89 +519,88 @@ export class AIService {
       taggedMessage,
     });
 
+    const stream = { appendAttempted: false, finished: false };
+    const reply = this.webService.createReplyStream(channelId, threadTs, teamId, userId);
     await this.redis.setParticipationInFlight(channelId, teamId);
+    try {
+      await this.webService.setThreadStatus(channelId, threadTs, 'is thinking…');
 
-    const historyMessages = await this.historyService.getHistoryWithOptions({
-      teamId,
-      channelId,
-      maxMessages: 200,
-      timeWindowMinutes: 120,
-    });
-
-    const history = this.formatHistory(historyMessages);
-
-    const customPrompt = userId ? await this.slackPersistenceService.getCustomPrompt(userId, teamId) : null;
-    const normalizedCustomPrompt = customPrompt?.trim() || null;
-
-    const participantSlackIds = extractParticipantSlackIds(historyMessages, {
-      excludeSlackIds: [MOONBEAM_SLACK_ID],
-    });
-    this.aiServiceLogger.info('Built participation context', {
-      teamId,
-      channelId,
-      historyMessagesCount: historyMessages.length,
-      participantCount: participantSlackIds.length,
-      hasCustomPrompt: normalizedCustomPrompt !== null,
-    });
-
-    const baseInstructions = normalizedCustomPrompt ?? MOONBEAM_SYSTEM_INSTRUCTIONS;
-
-    const input = `${history}\n\n---\n[Tagged message to respond to]:\n${taggedMessage}`;
-
-    return this.openAi.responses
-      .create({
-        model: GPT_MODEL,
-        reasoning: { effort: 'low' },
-        tools: [{ type: 'web_search_preview' }],
-        tool_choice: 'auto',
-        instructions: baseInstructions,
-        input,
-        user: `participation-${channelId}-${teamId}-DaBros2016`,
-      })
-      .then((x) => extractAndParseOpenAiResponse(x))
-      .then((result) => {
-        this.aiServiceLogger.info('Received participation model response', {
-          teamId,
-          channelId,
-          hasResult: !!result,
-          resultLength: result?.length ?? 0,
-        });
-
-        if (result) {
-          const formattedResult = ensureSentenceCaseAndPunctuation(result);
-          this.webService
-            .sendMessage(channelId, formattedResult, [{ type: 'markdown', text: formattedResult }])
-            .then(() => {
-              this.aiServiceLogger.info('Sent participation message to Slack', {
-                teamId,
-                channelId,
-              });
-              return this.redis.setHasParticipated(teamId, channelId);
-            })
-            .catch((e) =>
-              logError(this.aiServiceLogger, 'Failed to send AI participation message', e, {
-                teamId,
-                channelId,
-              }),
-            );
-        }
-      })
-      .catch(async (e) => {
-        await this.alertOnOpenAiRateLimit(e, 'participate');
-        logError(this.aiServiceLogger, 'Failed to generate AI participation response', e, {
-          teamId,
-          channelId,
-          taggedMessage,
-        });
-        throw e;
-      })
-      .finally(() => {
-        void this.redis.removeParticipationInFlight(channelId, teamId);
-        this.aiServiceLogger.info('Finished Moonbeam participation flow', {
-          teamId,
-          channelId,
-        });
+      const historyMessages = await this.historyService.getHistoryWithOptions({
+        teamId,
+        channelId,
+        maxMessages: 200,
+        timeWindowMinutes: 120,
       });
+
+      const history = this.formatHistory(historyMessages);
+
+      const customPrompt = await this.slackPersistenceService.getCustomPrompt(userId, teamId);
+      const normalizedCustomPrompt = customPrompt?.trim() || null;
+
+      const participantSlackIds = extractParticipantSlackIds(historyMessages, {
+        excludeSlackIds: [MOONBEAM_SLACK_ID],
+      });
+      this.aiServiceLogger.info('Built participation context', {
+        teamId,
+        channelId,
+        historyMessagesCount: historyMessages.length,
+        participantCount: participantSlackIds.length,
+        hasCustomPrompt: normalizedCustomPrompt !== null,
+      });
+
+      const baseInstructions = normalizedCustomPrompt ?? MOONBEAM_SYSTEM_INSTRUCTIONS;
+
+      const input = `${history}\n\n---\n[Tagged message to respond to]:\n${taggedMessage}`;
+
+      let pending = '';
+      let capitalized = false;
+      let lastChar = '';
+      await this.openAi.streamText(
+        {
+          stream: true,
+          model: GPT_MODEL,
+          reasoning: { effort: 'low' },
+          tools: [{ type: 'web_search_preview' }],
+          tool_choice: 'auto',
+          instructions: baseInstructions,
+          input,
+          user: `participation-${channelId}-${teamId}-DaBros2016`,
+        },
+        async (delta) => {
+          // Hold trailing whitespace until the next token so final punctuation stays adjacent.
+          const text = lastChar ? pending + delta : (pending + delta).trimStart();
+          let chunk = text.trimEnd();
+          pending = text.slice(chunk.length);
+          if (!chunk) return;
+          if (!capitalized) {
+            chunk = chunk.replace(/\p{L}/u, (letter) => {
+              capitalized = true;
+              return letter.toUpperCase();
+            });
+          }
+          lastChar = chunk.slice(-1);
+          // ChatStreamer buffers the text before attempting a network flush, which can reject.
+          stream.appendAttempted = true;
+          await reply.append({ markdown_text: chunk });
+        },
+      );
+      if (!lastChar) return;
+      await reply.stop(/[.!?]/.test(lastChar) ? undefined : { markdown_text: '.' });
+      stream.finished = true;
+      await this.redis.setHasParticipated(channelId, teamId);
+    } catch (e) {
+      if (stream.appendAttempted && !stream.finished) {
+        await reply
+          .stop()
+          .catch((error) => logError(this.aiServiceLogger, 'Failed to close Slack stream', error, { channelId }));
+      }
+      await this.alertOnOpenAiRateLimit(e, 'participate');
+      logError(this.aiServiceLogger, 'Failed to generate AI participation response', e, { teamId, channelId });
+      throw e;
+    } finally {
+      if (!stream.finished) await this.webService.setThreadStatus(channelId, threadTs, '');
+      await this.redis.removeParticipationInFlight(channelId, teamId);
+    }
   }
 
   private async getMoonbeamReleaseChangelog(): Promise<string> {
@@ -797,7 +782,13 @@ export class AIService {
       const isMoonbeamTagged = this.slackService.isUserMentioned(request.event.text, MOONBEAM_SLACK_ID);
       const isPosterMoonbeam = request.event.user === MOONBEAM_SLACK_ID;
       if (isMoonbeamTagged && !isPosterMoonbeam) {
-        return this.participate(request.team_id, request.event.channel, request.event.text, request.event.user);
+        return this.participate(
+          request.team_id,
+          request.event.channel,
+          request.event.text,
+          request.event.user,
+          request.event.thread_ts ?? request.event.ts,
+        );
       }
     }
   }

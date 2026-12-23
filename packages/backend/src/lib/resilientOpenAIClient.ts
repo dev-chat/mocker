@@ -1,6 +1,8 @@
 import type OpenAI from 'openai';
 import type {
   ResponseCreateParamsNonStreaming,
+  ResponseCreateParamsStreaming,
+  ResponseStreamEvent,
   Response as OpenAIResponse,
 } from 'openai/resources/responses/responses';
 import { Counter, Histogram, Registry } from 'prom-client';
@@ -64,6 +66,23 @@ export interface OpenAIClientLike {
 // Resilient client
 // ---------------------------------------------------------------------------
 
+export interface UnderlyingClient {
+  responses: OpenAIResponsesAPI & {
+    create(
+      params: ResponseCreateParamsStreaming,
+      options?: OpenAI.RequestOptions,
+    ): Promise<AsyncIterable<ResponseStreamEvent>>;
+  };
+}
+
+class StreamDeliveryError extends Error {
+  constructor(public readonly cause: unknown) {
+    super('Failed to deliver response text');
+  }
+}
+
+type RequestAttempt = (options?: OpenAI.RequestOptions) => Promise<OpenAIResponse>;
+
 export class ResilientOpenAIClient implements OpenAIClientLike {
   public readonly responses: OpenAIResponsesAPI;
 
@@ -88,7 +107,7 @@ export class ResilientOpenAIClient implements OpenAIClientLike {
   private readonly metricLatency: Histogram;
 
   constructor(
-    private readonly underlying: OpenAIClientLike,
+    private readonly underlying: UnderlyingClient,
     config?: Partial<OpenAIClientConfig>,
     registry?: Registry,
   ) {
@@ -130,7 +149,8 @@ export class ResilientOpenAIClient implements OpenAIClientLike {
     });
 
     this.responses = {
-      create: (params, options) => this.resilientCreate(params, options),
+      create: (params, options) =>
+        this.resilientCreate((opts) => this.underlying.responses.create(params, opts), options),
     };
   }
 
@@ -157,13 +177,48 @@ export class ResilientOpenAIClient implements OpenAIClientLike {
   // Core resilient dispatch
   // ---------------------------------------------------------------------------
 
+  public async streamText(
+    params: ResponseCreateParamsStreaming,
+    onText: (delta: string) => Promise<void>,
+  ): Promise<void> {
+    // Retrying after delivery begins would replay text into the same Slack message.
+    let delivered = false;
+    await this.resilientCreate(
+      async (options) => {
+        // Consume inside the timed attempt so its abort signal also covers reads after headers.
+        const events = await this.underlying.responses.create(params, options);
+        for await (const event of events) {
+          options?.signal?.throwIfAborted();
+          if (event.type === 'response.output_text.delta') {
+            delivered = true;
+            try {
+              await onText(event.delta);
+            } catch (cause) {
+              throw new StreamDeliveryError(cause);
+            }
+          } else if (event.type === 'response.completed') {
+            return event.response;
+          } else if (event.type === 'error') {
+            throw new Error(event.message);
+          } else if (event.type === 'response.failed' || event.type === 'response.incomplete') {
+            throw new Error(event.response.error?.message ?? event.type);
+          }
+        }
+        throw new Error('OpenAI stream ended before completion');
+      },
+      undefined,
+      () => !delivered,
+    );
+  }
+
   private async resilientCreate(
-    params: ResponseCreateParamsNonStreaming,
+    request: RequestAttempt,
     options?: OpenAI.RequestOptions,
+    canRetry: () => boolean = () => true,
   ): Promise<OpenAIResponse> {
     // Feature-flag bypass: delegate directly to underlying client
     if (!this.config.featureFlagResilient) {
-      return this.underlying.responses.create(params, options);
+      return request(options);
     }
 
     // --- Circuit-breaker check ---
@@ -189,13 +244,14 @@ export class ResilientOpenAIClient implements OpenAIClientLike {
     this.metricRequestsTotal.inc({ status: 'attempted' });
 
     try {
-      const result = await this.attemptWithRetry(params, options);
+      const result = await this.attemptWithRetry(request, options, canRetry);
       this.onSuccess();
       this.metricRequestsTotal.inc({ status: 'success' });
       endTimer({ status: 'success' });
       return result;
     } catch (error) {
-      this.onFailure(error);
+      // Downstream delivery failures should not open the OpenAI circuit.
+      if (!(error instanceof StreamDeliveryError)) this.onFailure(error);
       this.metricFailuresTotal.inc({ reason: 'error' });
       endTimer({ status: 'error' });
       throw error;
@@ -209,8 +265,9 @@ export class ResilientOpenAIClient implements OpenAIClientLike {
   // ---------------------------------------------------------------------------
 
   private async attemptWithRetry(
-    params: ResponseCreateParamsNonStreaming,
+    request: RequestAttempt,
     options?: OpenAI.RequestOptions,
+    canRetry: () => boolean = () => true,
   ): Promise<OpenAIResponse> {
     let lastError: unknown;
 
@@ -223,7 +280,7 @@ export class ResilientOpenAIClient implements OpenAIClientLike {
       }
 
       try {
-        return await this.attemptWithTimeout(params, options);
+        return await this.attemptWithTimeout(request, options);
       } catch (error) {
         lastError = error;
 
@@ -234,7 +291,7 @@ export class ResilientOpenAIClient implements OpenAIClientLike {
         }
 
         const isLast = attempt === this.config.retries;
-        if (isLast) {
+        if (isLast || !canRetry()) {
           break;
         }
 
@@ -257,17 +314,14 @@ export class ResilientOpenAIClient implements OpenAIClientLike {
   // Single attempt with AbortController timeout
   // ---------------------------------------------------------------------------
 
-  private async attemptWithTimeout(
-    params: ResponseCreateParamsNonStreaming,
-    options?: OpenAI.RequestOptions,
-  ): Promise<OpenAIResponse> {
+  private async attemptWithTimeout(request: RequestAttempt, options?: OpenAI.RequestOptions): Promise<OpenAIResponse> {
     const controller = new AbortController();
     const timer = setTimeout(() => {
       controller.abort();
     }, this.config.timeoutMs);
 
     try {
-      return await this.underlying.responses.create(params, {
+      return await request({
         ...options,
         signal: controller.signal,
       });

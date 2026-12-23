@@ -34,6 +34,29 @@ export class WebService {
   private web: WebClient = new WebClient(process.env.MUZZLE_BOT_TOKEN);
   logger = logger.child({ module: 'WebService' });
 
+  public async setThreadStatus(channel: string, threadTs: string, status: string): Promise<void> {
+    try {
+      await this.web.assistant.threads.setStatus({
+        channel_id: channel,
+        thread_ts: threadTs,
+        status,
+        loading_messages: status ? ['Thinking…', 'Working on a reply…'] : undefined,
+      });
+    } catch (error) {
+      logError(this.logger, 'Failed to update Slack thread status', error, { channel, threadTs });
+    }
+  }
+
+  public createReplyStream(channel: string, threadTs: string, teamId: string, userId: string) {
+    return this.web.chatStream({
+      channel,
+      thread_ts: threadTs,
+      recipient_team_id: teamId,
+      recipient_user_id: userId,
+      buffer_size: 64,
+    });
+  }
+
   /**
    * Handles deletion of messages.
    */

@@ -1,3 +1,5 @@
+import type * as Slack from '@slack/web-api';
+import { createRequire } from 'node:module';
 import { vi } from 'vitest';
 import { WebService } from './web.service';
 
@@ -25,6 +27,68 @@ describe('WebService', () => {
     vi.clearAllMocks();
     webService = new WebService();
     mockWebClient = (webService as unknown as WebServicePrivate).web;
+  });
+
+  describe('Slack streaming', () => {
+    // Bypass the suite's Slack alias to exercise the SDK buffer with mocked API methods.
+    const { WebClient } = createRequire(__filename)('@slack/web-api') as typeof Slack;
+    const setup = () => {
+      const client = new WebClient('test');
+      Object.assign(webService, { web: client });
+      return client;
+    };
+
+    it('sets and clears loading messages in the same thread', async () => {
+      const setStatus = vi.spyOn(setup().assistant.threads, 'setStatus').mockResolvedValue({ ok: true });
+      await webService.setThreadStatus('C1', '100.1', 'is thinking…');
+      await webService.setThreadStatus('C1', '100.1', '');
+      expect(setStatus.mock.calls).toEqual([
+        [
+          {
+            channel_id: 'C1',
+            thread_ts: '100.1',
+            status: 'is thinking…',
+            loading_messages: ['Thinking…', 'Working on a reply…'],
+          },
+        ],
+        [{ channel_id: 'C1', thread_ts: '100.1', status: '', loading_messages: undefined }],
+      ]);
+    });
+
+    it('logs status failures without blocking cleanup', async () => {
+      vi.spyOn(setup().assistant.threads, 'setStatus').mockRejectedValue(new Error('missing_scope'));
+      const log = vi.spyOn(webService.logger, 'error');
+      await expect(webService.setThreadStatus('C1', '100.1', '')).resolves.toBeUndefined();
+      expect(log).toHaveBeenCalled();
+    });
+
+    it('targets the requesting user and flushes buffered text on stop', async () => {
+      const { chat } = setup();
+      const start = vi.spyOn(chat, 'startStream').mockResolvedValue({ ok: true, ts: '101.1' });
+      const stop = vi.spyOn(chat, 'stopStream').mockResolvedValue({ ok: true });
+      const reply = webService.createReplyStream('C1', '100.1', 'T1', 'U1');
+      await reply.append({ markdown_text: 'a'.repeat(63) });
+      expect(start).not.toHaveBeenCalled();
+      await reply.append({ markdown_text: 'b' });
+      expect(start).toHaveBeenCalledWith(
+        expect.objectContaining({
+          channel: 'C1',
+          thread_ts: '100.1',
+          recipient_team_id: 'T1',
+          recipient_user_id: 'U1',
+          chunks: [{ type: 'markdown_text', text: 'a'.repeat(63) + 'b' }],
+        }),
+      );
+      await reply.append({ markdown_text: ' end' });
+      await reply.stop();
+      expect(stop).toHaveBeenCalledWith(
+        expect.objectContaining({
+          channel: 'C1',
+          ts: '101.1',
+          chunks: [{ type: 'markdown_text', text: ' end' }],
+        }),
+      );
+    });
   });
 
   describe('sendMessage', () => {

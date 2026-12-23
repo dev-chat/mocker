@@ -2,6 +2,7 @@ import { vi, it, describe, expect, beforeEach } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { ResilientOpenAIClient } from '../lib/resilientOpenAIClient';
 import { AIService } from './ai.service';
 import type { MessageWithName } from '../shared/models/message/message-with-name';
 import { MOONBEAM_SLACK_ID } from './ai.constants';
@@ -374,7 +375,7 @@ describe('AIService', () => {
   });
 
   describe('handle', () => {
-    it('participates when Moonbeam is tagged and user is not muzzled', async () => {
+    it.each([undefined, '100.1'])('routes Moonbeam mentions with thread_ts %s', async (threadTs) => {
       (aiService.slackService.containsTag as Mock).mockReturnValue(true);
       (aiService.slackService.isUserMentioned as Mock).mockReturnValue(true);
       (aiService.muzzlePersistenceService.isUserMuzzled as Mock).mockResolvedValue(false);
@@ -385,11 +386,19 @@ describe('AIService', () => {
         event: {
           user: 'U1',
           channel: 'C1',
+          ts: '101.1',
+          thread_ts: threadTs,
           text: `<@${MOONBEAM_SLACK_ID}> hello`,
         },
       } as never);
 
-      expect(participateSpy).toHaveBeenCalledWith('T1', 'C1', `<@${MOONBEAM_SLACK_ID}> hello`, 'U1');
+      expect(participateSpy).toHaveBeenCalledWith(
+        'T1',
+        'C1',
+        `<@${MOONBEAM_SLACK_ID}> hello`,
+        'U1',
+        threadTs ?? '101.1',
+      );
     });
 
     it('does not participate if requesting user is muzzled', async () => {
@@ -603,124 +612,103 @@ describe('AIService', () => {
   });
 
   describe('participate', () => {
-    it('should be defined', () => {
-      expect(aiService.participate).toBeDefined();
+    const create = vi.fn();
+    const append = vi.fn();
+    const stop = vi.fn();
+    const participate = () => aiService.participate('T1', 'C1', 'hi', 'U1', '100.1');
+
+    beforeEach(() => {
+      create.mockReset();
+      append.mockReset().mockResolvedValue({ ok: true });
+      stop.mockReset().mockResolvedValue({ ok: true });
+      aiService.openAi = new ResilientOpenAIClient({ responses: { create } }, { featureFlagResilient: true });
+      Object.assign(aiService.webService, {
+        createReplyStream: vi.fn(() => ({ append, stop })),
+        setThreadStatus: vi.fn(),
+      });
     });
 
-    it('sends participation response and sets participation marker', async () => {
-      (aiService.historyService.getHistoryWithOptions as Mock).mockResolvedValue([
-        { slackId: 'U2', name: 'Jane', message: 'Hello' },
-      ]);
-      (aiService.openAi.responses.create as Mock).mockResolvedValue({
-        output: [{ type: 'message', content: [{ type: 'output_text', text: 'Participation response' }] }],
-      });
-      (aiService.webService.sendMessage as Mock).mockResolvedValue({ ok: true });
-
-      await aiService.participate('T1', 'C1', '<@moonbeam> hi');
-      await Promise.resolve();
-
-      expect(aiService.openAi.responses.create).toHaveBeenCalledWith(
-        expect.objectContaining({ tools: [{ type: 'web_search_preview' }], tool_choice: 'auto' }),
+    it('streams ordered deltas before completion and closes the reply', async () => {
+      async function* events() {
+        yield { type: 'response.output_text.delta', delta: '  élan ' };
+        expect(append).toHaveBeenCalledWith({ markdown_text: 'Élan' });
+        yield { type: 'response.output_text.delta', delta: 'vital  ' };
+        yield { type: 'response.completed', response: {} };
+      }
+      create.mockResolvedValue(events());
+      await participate();
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stream: true,
+          tools: [{ type: 'web_search_preview' }],
+          tool_choice: 'auto',
+          instructions: expect.stringContaining('You are Moonbeam'),
+        }),
+        expect.anything(),
       );
-      expect(aiService.webService.sendMessage).toHaveBeenCalledWith('C1', 'Participation response.', [
-        { type: 'markdown', text: 'Participation response.' },
+      expect(aiService.webService.createReplyStream).toHaveBeenCalledWith('C1', '100.1', 'T1', 'U1');
+      expect(aiService.webService.setThreadStatus).toHaveBeenNthCalledWith(1, 'C1', '100.1', 'is thinking…');
+      expect(append).toHaveBeenLastCalledWith({ markdown_text: ' vital' });
+      expect(stop).toHaveBeenCalledWith({ markdown_text: '.' });
+      expect(aiService.webService.sendMessage).not.toHaveBeenCalled();
+      expect(aiService.redis.setHasParticipated).toHaveBeenCalledWith('C1', 'T1');
+    });
+
+    it('uses custom instructions and preserves terminal punctuation', async () => {
+      (aiService.slackPersistenceService.getCustomPrompt as Mock).mockResolvedValue('write haiku');
+      create.mockResolvedValue([
+        { type: 'response.output_text.delta', delta: 'why?' },
+        { type: 'response.completed', response: {} },
       ]);
-      expect(aiService.redis.setHasParticipated).toHaveBeenCalledWith('T1', 'C1');
+      await participate();
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ instructions: 'write haiku' }), expect.anything());
+      expect(append).toHaveBeenCalledWith({ markdown_text: 'Why?' });
+      expect(stop).toHaveBeenCalledWith(undefined);
+    });
+
+    it('clears the status without posting an empty reply', async () => {
+      create.mockResolvedValue([{ type: 'response.completed', response: {} }]);
+      await participate();
+      expect(stop).not.toHaveBeenCalled();
+      expect(aiService.webService.setThreadStatus).toHaveBeenLastCalledWith('C1', '100.1', '');
+      expect(aiService.redis.setHasParticipated).not.toHaveBeenCalled();
+    });
+
+    it('attempts to close a failed first flush and releases state even if cleanup fails', async () => {
+      create.mockResolvedValue([{ type: 'response.output_text.delta', delta: 'a'.repeat(64) }]);
+      append.mockRejectedValueOnce(new Error('flush failed'));
+      stop.mockRejectedValueOnce(new Error('stop failed'));
+      await expect(participate()).rejects.toThrow('Failed to deliver response text');
+      expect(stop).toHaveBeenCalledOnce();
+      expect(aiService.webService.setThreadStatus).toHaveBeenLastCalledWith('C1', '100.1', '');
       expect(aiService.redis.removeParticipationInFlight).toHaveBeenCalledWith('C1', 'T1');
+      expect(aiService.redis.setHasParticipated).not.toHaveBeenCalled();
     });
 
-    it('throws when participate model call fails', async () => {
-      (aiService.historyService.getHistoryWithOptions as Mock).mockResolvedValue([]);
-      (aiService.openAi.responses.create as Mock).mockRejectedValue(new Error('model fail'));
+    it('retries a failed stop without appending the final punctuation twice', async () => {
+      create.mockResolvedValue([
+        { type: 'response.output_text.delta', delta: 'hello' },
+        { type: 'response.completed', response: {} },
+      ]);
+      stop.mockRejectedValueOnce(new Error('stop failed'));
+      await expect(participate()).rejects.toThrow('stop failed');
+      expect(stop.mock.calls).toEqual([[{ markdown_text: '.' }], []]);
+      expect(aiService.redis.setHasParticipated).not.toHaveBeenCalled();
+    });
 
-      await expect(aiService.participate('T1', 'C1', 'hi')).rejects.toThrow('model fail');
+    it.each(['buffered', 'flushed'])('closes a %s partial stream without replaying text', async (state) => {
+      append.mockResolvedValueOnce(state === 'buffered' ? null : { ok: true });
+      async function* events() {
+        yield { type: 'response.output_text.delta', delta: 'partial' };
+        throw Object.assign(new Error('model fail'), { status: 500 });
+      }
+      create.mockResolvedValue(events());
+      await expect(participate()).rejects.toThrow('model fail');
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(stop).toHaveBeenCalledOnce();
+      expect(aiService.webService.setThreadStatus).toHaveBeenLastCalledWith('C1', '100.1', '');
+      expect(aiService.redis.setHasParticipated).not.toHaveBeenCalled();
       expect(aiService.redis.removeParticipationInFlight).toHaveBeenCalledWith('C1', 'T1');
-    });
-
-    it('formats participation responses with capitalization and punctuation', async () => {
-      (aiService.historyService.getHistoryWithOptions as Mock).mockResolvedValue([]);
-      (aiService.openAi.responses.create as Mock).mockResolvedValue({
-        output: [{ type: 'message', content: [{ type: 'output_text', text: 'hello moonbeam' }] }],
-      });
-
-      await aiService.participate('T1', 'C1', 'hi');
-      await Promise.resolve();
-
-      expect(aiService.webService.sendMessage).toHaveBeenCalledWith('C1', 'Hello moonbeam.', [
-        { type: 'markdown', text: 'Hello moonbeam.' },
-      ]);
-    });
-
-    it('formats participation responses that start with a non-ascii letter', async () => {
-      (aiService.historyService.getHistoryWithOptions as Mock).mockResolvedValue([]);
-      (aiService.openAi.responses.create as Mock).mockResolvedValue({
-        output: [{ type: 'message', content: [{ type: 'output_text', text: 'élan vital' }] }],
-      });
-
-      await aiService.participate('T1', 'C1', 'hi');
-      await Promise.resolve();
-
-      expect(aiService.webService.sendMessage).toHaveBeenCalledWith('C1', 'Élan vital.', [
-        { type: 'markdown', text: 'Élan vital.' },
-      ]);
-    });
-
-    it('preserves existing terminal punctuation in participation responses', async () => {
-      (aiService.historyService.getHistoryWithOptions as Mock).mockResolvedValue([]);
-      (aiService.openAi.responses.create as Mock).mockResolvedValue({
-        output: [{ type: 'message', content: [{ type: 'output_text', text: 'what do you think?' }] }],
-      });
-
-      await aiService.participate('T1', 'C1', 'hi');
-      await Promise.resolve();
-
-      expect(aiService.webService.sendMessage).toHaveBeenCalledWith('C1', 'What do you think?', [
-        { type: 'markdown', text: 'What do you think?' },
-      ]);
-    });
-  });
-
-  describe('participate with custom prompt', () => {
-    it('uses custom prompt as system instructions when userId is provided and user has a custom prompt', async () => {
-      (aiService.slackPersistenceService.getCustomPrompt as Mock).mockResolvedValue('always respond in haiku');
-      (aiService.historyService.getHistoryWithOptions as Mock).mockResolvedValue([]);
-      const createSpy = aiService.openAi.responses.create as Mock;
-      createSpy.mockResolvedValue({
-        output: [{ type: 'message', content: [{ type: 'output_text', text: 'A haiku response' }] }],
-      });
-
-      await aiService.participate('T1', 'C1', 'hi', 'U1');
-
-      const callArgs = createSpy.mock.calls[0][0] as { instructions: string };
-      expect(callArgs.instructions).toContain('always respond in haiku');
-    });
-
-    it('uses MOONBEAM_SYSTEM_INSTRUCTIONS when userId is not provided', async () => {
-      (aiService.historyService.getHistoryWithOptions as Mock).mockResolvedValue([]);
-      const createSpy = aiService.openAi.responses.create as Mock;
-      createSpy.mockResolvedValue({
-        output: [{ type: 'message', content: [{ type: 'output_text', text: 'Default response' }] }],
-      });
-
-      await aiService.participate('T1', 'C1', 'hi');
-
-      const callArgs = createSpy.mock.calls[0][0] as { instructions: string };
-      expect(callArgs.instructions).toContain('You are Moonbeam');
-      expect(aiService.slackPersistenceService.getCustomPrompt).not.toHaveBeenCalled();
-    });
-
-    it('uses MOONBEAM_SYSTEM_INSTRUCTIONS when user has no custom prompt', async () => {
-      (aiService.slackPersistenceService.getCustomPrompt as Mock).mockResolvedValue(null);
-      (aiService.historyService.getHistoryWithOptions as Mock).mockResolvedValue([]);
-      const createSpy = aiService.openAi.responses.create as Mock;
-      createSpy.mockResolvedValue({
-        output: [{ type: 'message', content: [{ type: 'output_text', text: 'Default response' }] }],
-      });
-
-      await aiService.participate('T1', 'C1', 'hi', 'U1');
-
-      const callArgs = createSpy.mock.calls[0][0] as { instructions: string };
-      expect(callArgs.instructions).toContain('You are Moonbeam');
     });
   });
 
