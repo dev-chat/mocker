@@ -1,6 +1,6 @@
 import { vi, it, describe, expect, beforeEach, afterEach } from 'vitest';
 import { ResilientOpenAIClient, ResilientOpenAIError, METRIC_NAMES } from './resilientOpenAIClient';
-import type { OpenAIClientLike } from './resilientOpenAIClient';
+import type { UnderlyingClient } from './resilientOpenAIClient';
 import { Registry } from 'prom-client';
 import type { OpenAIClientConfig } from '../config/openai';
 
@@ -17,7 +17,7 @@ const makeResponse = (text = 'hello') => ({
   ],
 });
 
-const makeUnderlying = (createImpl: Mock): OpenAIClientLike => ({
+const makeUnderlying = (createImpl: Mock): UnderlyingClient => ({
   responses: {
     create: createImpl,
   },
