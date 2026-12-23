@@ -674,6 +674,28 @@ describe('AIService', () => {
       expect(aiService.redis.setHasParticipated).not.toHaveBeenCalled();
     });
 
+    it('attempts to close a failed first flush and releases state even if cleanup fails', async () => {
+      create.mockResolvedValue([{ type: 'response.output_text.delta', delta: 'a'.repeat(64) }]);
+      append.mockRejectedValueOnce(new Error('flush failed'));
+      stop.mockRejectedValueOnce(new Error('stop failed'));
+      await expect(participate()).rejects.toThrow('Failed to deliver response text');
+      expect(stop).toHaveBeenCalledOnce();
+      expect(aiService.webService.setThreadStatus).toHaveBeenLastCalledWith('C1', '100.1', '');
+      expect(aiService.redis.removeParticipationInFlight).toHaveBeenCalledWith('C1', 'T1');
+      expect(aiService.redis.setHasParticipated).not.toHaveBeenCalled();
+    });
+
+    it('retries a failed stop without appending the final punctuation twice', async () => {
+      create.mockResolvedValue([
+        { type: 'response.output_text.delta', delta: 'hello' },
+        { type: 'response.completed', response: {} },
+      ]);
+      stop.mockRejectedValueOnce(new Error('stop failed'));
+      await expect(participate()).rejects.toThrow('stop failed');
+      expect(stop.mock.calls).toEqual([[{ markdown_text: '.' }], []]);
+      expect(aiService.redis.setHasParticipated).not.toHaveBeenCalled();
+    });
+
     it.each(['buffered', 'flushed'])('closes a %s partial stream without replaying text', async (state) => {
       append.mockResolvedValueOnce(state === 'buffered' ? null : { ok: true });
       async function* events() {

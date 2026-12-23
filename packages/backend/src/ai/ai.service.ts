@@ -519,9 +519,9 @@ export class AIService {
       taggedMessage,
     });
 
-    await this.redis.setParticipationInFlight(channelId, teamId);
-    const stream = { hasText: false, finished: false };
+    const stream = { appendAttempted: false, finished: false };
     const reply = this.webService.createReplyStream(channelId, threadTs, teamId, userId);
+    await this.redis.setParticipationInFlight(channelId, teamId);
     try {
       await this.webService.setThreadStatus(channelId, threadTs, 'is thinking…');
 
@@ -579,8 +579,9 @@ export class AIService {
             });
           }
           lastChar = chunk.slice(-1);
+          // ChatStreamer buffers the text before attempting a network flush, which can reject.
+          stream.appendAttempted = true;
           await reply.append({ markdown_text: chunk });
-          stream.hasText = true;
         },
       );
       if (!lastChar) return;
@@ -588,7 +589,7 @@ export class AIService {
       stream.finished = true;
       await this.redis.setHasParticipated(channelId, teamId);
     } catch (e) {
-      if (stream.hasText && !stream.finished) {
+      if (stream.appendAttempted && !stream.finished) {
         await reply
           .stop()
           .catch((error) => logError(this.aiServiceLogger, 'Failed to close Slack stream', error, { channelId }));
