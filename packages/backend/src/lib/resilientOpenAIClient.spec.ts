@@ -1,3 +1,4 @@
+import OpenAI from 'openai';
 import { vi, it, describe, expect, beforeEach, afterEach } from 'vitest';
 import { ResilientOpenAIClient, ResilientOpenAIError, METRIC_NAMES } from './resilientOpenAIClient';
 import type { UnderlyingClient } from './resilientOpenAIClient';
@@ -50,6 +51,73 @@ describe('ResilientOpenAIClient', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  describe('streamText', () => {
+    const params = { model: 'gpt-4o', input: 'hello', stream: true } as const;
+    const delta = { type: 'response.output_text.delta', delta: 'hello' };
+    const transientError = Object.assign(new Error('unavailable'), { status: 503 });
+
+    it('retries a transient stream failure before any text is delivered', async () => {
+      async function* interrupted() {
+        yield { type: 'response.created' };
+        throw transientError;
+      }
+      const create = vi
+        .fn()
+        .mockResolvedValueOnce(interrupted())
+        .mockResolvedValueOnce([delta, { type: 'response.completed', response: makeResponse() }]);
+      const client = new ResilientOpenAIClient(makeUnderlying(create), fastConfig(), registry);
+      const onText = vi.fn();
+      const result = client.streamText(params, onText);
+      await vi.runAllTimersAsync();
+      await result;
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(onText).toHaveBeenCalledExactlyOnceWith('hello');
+    });
+
+    it('does not replay text after a transient mid-stream failure', async () => {
+      async function* interrupted() {
+        yield delta;
+        throw transientError;
+      }
+      const create = vi.fn().mockResolvedValue(interrupted());
+      const client = new ResilientOpenAIClient(makeUnderlying(create), fastConfig(), registry);
+      const onText = vi.fn();
+      const result = expect(client.streamText(params, onText)).rejects.toBe(transientError);
+      await vi.runAllTimersAsync();
+      await result;
+      expect(create).toHaveBeenCalledOnce();
+      expect(onText).toHaveBeenCalledExactlyOnceWith('hello');
+    });
+
+    it('aborts a stalled SDK stream after headers and releases the concurrency slot', async () => {
+      const aborted = vi.fn();
+      const sdk = new OpenAI({
+        apiKey: 'test',
+        fetch: async (_url, init) => {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              init?.signal?.addEventListener('abort', () => {
+                aborted();
+                controller.error(new DOMException('Aborted', 'AbortError'));
+              });
+            },
+          });
+          return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } });
+        },
+      });
+      const client = new ResilientOpenAIClient(sdk, fastConfig({ retries: 0, concurrency: 1 }), registry);
+      const result = expect(client.streamText(params, vi.fn())).rejects.toMatchObject({ code: 'TIMEOUT' });
+      await vi.advanceTimersByTimeAsync(499);
+      expect(aborted).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await result;
+      expect(aborted).toHaveBeenCalledOnce();
+      const next = vi.spyOn(sdk.responses, 'create').mockRejectedValue(new Error('next request'));
+      await expect(client.streamText(params, vi.fn())).rejects.toThrow('next request');
+      expect(next).toHaveBeenCalledOnce();
+    });
   });
 
   // -------------------------------------------------------------------------

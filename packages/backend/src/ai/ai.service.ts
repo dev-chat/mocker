@@ -586,7 +586,7 @@ export class AIService {
       if (!lastChar) return;
       await reply.stop(/[.!?]/.test(lastChar) ? undefined : { markdown_text: '.' });
       stream.finished = true;
-      await this.redis.setHasParticipated(teamId, channelId);
+      await this.redis.setHasParticipated(channelId, teamId);
     } catch (e) {
       if (stream.started && !stream.finished) {
         await reply

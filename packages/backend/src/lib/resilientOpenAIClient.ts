@@ -185,8 +185,10 @@ export class ResilientOpenAIClient implements OpenAIClientLike {
     let delivered = false;
     await this.resilientCreate(
       async (options) => {
+        // Consume inside the timed attempt so its abort signal also covers reads after headers.
         const events = await this.underlying.responses.create(params, options);
         for await (const event of events) {
+          options?.signal?.throwIfAborted();
           if (event.type === 'response.output_text.delta') {
             delivered = true;
             try {

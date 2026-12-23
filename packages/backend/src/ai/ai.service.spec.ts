@@ -651,7 +651,7 @@ describe('AIService', () => {
       expect(append).toHaveBeenLastCalledWith({ markdown_text: ' vital' });
       expect(stop).toHaveBeenCalledWith({ markdown_text: '.' });
       expect(aiService.webService.sendMessage).not.toHaveBeenCalled();
-      expect(aiService.redis.setHasParticipated).toHaveBeenCalledWith('T1', 'C1');
+      expect(aiService.redis.setHasParticipated).toHaveBeenCalledWith('C1', 'T1');
     });
 
     it('uses custom instructions and preserves terminal punctuation', async () => {
