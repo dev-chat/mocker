@@ -674,7 +674,8 @@ describe('AIService', () => {
       expect(aiService.redis.setHasParticipated).not.toHaveBeenCalled();
     });
 
-    it('closes partial streams without replaying already sent text', async () => {
+    it.each(['buffered', 'flushed'])('closes a %s partial stream without replaying text', async (state) => {
+      append.mockResolvedValueOnce(state === 'buffered' ? null : { ok: true });
       async function* events() {
         yield { type: 'response.output_text.delta', delta: 'partial' };
         throw Object.assign(new Error('model fail'), { status: 500 });
