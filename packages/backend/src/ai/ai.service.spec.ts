@@ -388,6 +388,7 @@ describe('AIService', () => {
           channel: 'C1',
           ts: '101.1',
           thread_ts: threadTs,
+          channel_type: 'channel',
           text: `<@${MOONBEAM_SLACK_ID}> hello`,
         },
       } as never);
@@ -398,6 +399,7 @@ describe('AIService', () => {
         `<@${MOONBEAM_SLACK_ID}> hello`,
         'U1',
         threadTs ?? '101.1',
+        'channel',
       );
     });
 
@@ -620,9 +622,10 @@ describe('AIService', () => {
     beforeEach(() => {
       create.mockReset();
       append.mockReset().mockResolvedValue({ ok: true });
-      stop.mockReset().mockResolvedValue({ ok: true });
+      stop.mockReset().mockResolvedValue({ ok: true, ts: '101.2' });
       aiService.openAi = new ResilientOpenAIClient({ responses: { create } }, { featureFlagResilient: true });
       Object.assign(aiService.webService, {
+        broadcastThreadReply: vi.fn().mockResolvedValue(undefined),
         createReplyStream: vi.fn(() => ({ append, stop })),
         setThreadStatus: vi.fn(),
       });
@@ -650,8 +653,58 @@ describe('AIService', () => {
       expect(aiService.webService.setThreadStatus).toHaveBeenNthCalledWith(1, 'C1', '100.1', 'is thinking…');
       expect(append).toHaveBeenLastCalledWith({ markdown_text: ' vital' });
       expect(stop).toHaveBeenCalledWith({ markdown_text: '.' });
+      expect(aiService.webService.broadcastThreadReply).toHaveBeenCalledExactlyOnceWith('C1', '101.2');
+      expect(stop).toHaveBeenCalledBefore(vi.mocked(aiService.webService.broadcastThreadReply));
       expect(aiService.webService.sendMessage).not.toHaveBeenCalled();
       expect(aiService.redis.setHasParticipated).toHaveBeenCalledWith('C1', 'T1');
+    });
+
+    it('keeps the completed thread reply when the channel broadcast fails', async () => {
+      create.mockResolvedValue([
+        { type: 'response.output_text.delta', delta: 'hello' },
+        { type: 'response.completed', response: {} },
+      ]);
+      stop.mockResolvedValueOnce({ ok: true, message: { ts: '102.3' } });
+      vi.mocked(aiService.webService.broadcastThreadReply).mockRejectedValueOnce(new Error('broadcast failed'));
+      await participate();
+      expect(aiService.webService.broadcastThreadReply).toHaveBeenCalledExactlyOnceWith('C1', '102.3');
+      expect(stop).toHaveBeenCalledOnce();
+      expect(aiService.redis.setHasParticipated).toHaveBeenCalledWith('C1', 'T1');
+    });
+
+    it.each([
+      ['G1', 'mpim', 0],
+      ['G1', 'group', 1],
+      ['G1', undefined, 0],
+      ['D1', 'im', 0],
+      ['C1', 'channel', 1],
+    ] as const)('routes %s (%s) to the thread with %s broadcasts', async (channel, channelType, broadcasts) => {
+      vi.mocked(aiService.slackService.containsTag).mockReturnValue(true);
+      vi.mocked(aiService.slackService.isUserMentioned).mockReturnValue(true);
+      create.mockResolvedValue([
+        { type: 'response.output_text.delta', delta: 'hello' },
+        { type: 'response.completed', response: {} },
+      ]);
+      await aiService.handle({
+        team_id: 'T1',
+        event: { channel, channel_type: channelType, user: 'U1', ts: '100.1', text: `<@${MOONBEAM_SLACK_ID}> hi` },
+      } as never);
+      expect(stop).toHaveBeenCalledOnce();
+      expect(aiService.webService.broadcastThreadReply).toHaveBeenCalledTimes(broadcasts);
+    });
+
+    it.each([
+      ['D1', '101.2'],
+      ['C1', undefined],
+      ['C1', '100.1'],
+    ])('skips DMs and invalid reply timestamps (%s, %s)', async (channel, ts) => {
+      create.mockResolvedValue([
+        { type: 'response.output_text.delta', delta: 'hello' },
+        { type: 'response.completed', response: {} },
+      ]);
+      stop.mockResolvedValueOnce({ ok: true, ts });
+      await aiService.participate('T1', channel, 'hi', 'U1', '100.1');
+      expect(aiService.webService.broadcastThreadReply).not.toHaveBeenCalled();
     });
 
     it('uses custom instructions and preserves terminal punctuation', async () => {
@@ -671,6 +724,7 @@ describe('AIService', () => {
       await participate();
       expect(stop).not.toHaveBeenCalled();
       expect(aiService.webService.setThreadStatus).toHaveBeenLastCalledWith('C1', '100.1', '');
+      expect(aiService.webService.broadcastThreadReply).not.toHaveBeenCalled();
       expect(aiService.redis.setHasParticipated).not.toHaveBeenCalled();
     });
 
@@ -682,6 +736,7 @@ describe('AIService', () => {
       expect(stop).toHaveBeenCalledOnce();
       expect(aiService.webService.setThreadStatus).toHaveBeenLastCalledWith('C1', '100.1', '');
       expect(aiService.redis.removeParticipationInFlight).toHaveBeenCalledWith('C1', 'T1');
+      expect(aiService.webService.broadcastThreadReply).not.toHaveBeenCalled();
       expect(aiService.redis.setHasParticipated).not.toHaveBeenCalled();
     });
 
@@ -693,6 +748,7 @@ describe('AIService', () => {
       stop.mockRejectedValueOnce(new Error('stop failed'));
       await expect(participate()).rejects.toThrow('stop failed');
       expect(stop.mock.calls).toEqual([[{ markdown_text: '.' }], []]);
+      expect(aiService.webService.broadcastThreadReply).not.toHaveBeenCalled();
       expect(aiService.redis.setHasParticipated).not.toHaveBeenCalled();
     });
 
@@ -707,6 +763,7 @@ describe('AIService', () => {
       expect(create).toHaveBeenCalledTimes(1);
       expect(stop).toHaveBeenCalledOnce();
       expect(aiService.webService.setThreadStatus).toHaveBeenLastCalledWith('C1', '100.1', '');
+      expect(aiService.webService.broadcastThreadReply).not.toHaveBeenCalled();
       expect(aiService.redis.setHasParticipated).not.toHaveBeenCalled();
       expect(aiService.redis.removeParticipationInFlight).toHaveBeenCalledWith('C1', 'T1');
     });
