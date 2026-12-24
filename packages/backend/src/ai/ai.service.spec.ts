@@ -403,6 +403,7 @@ describe('AIService', () => {
         `<@${MOONBEAM_SLACK_ID}> hello`,
         'U1',
         threadTs ?? '101.1',
+        !!threadTs,
       );
     });
 
@@ -642,6 +643,13 @@ describe('AIService', () => {
       }
       create.mockResolvedValue(events());
       await participate();
+      expect(aiService.historyService.getHistoryWithOptions).toHaveBeenCalledWith({
+        teamId: 'T1',
+        channelId: 'C1',
+        threadTs: undefined,
+        maxMessages: 200,
+        timeWindowMinutes: 120,
+      });
       expect(create).toHaveBeenCalledWith(
         expect.objectContaining({
           stream: true,
