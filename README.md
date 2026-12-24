@@ -338,6 +338,7 @@ docker logs <container-id> | jq .
 
 - **Sentiment Analysis** - Analyzes message tone
 - **AI Summaries** - Generates summaries of message threads
+- **/image Slash Command** - Generates images with Nano Banana 3
 
 Schema changes are managed by TypeORM using your configured synchronization settings.
 

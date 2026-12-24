@@ -1,5 +1,5 @@
 export const GPT_MODEL = 'gpt-6-luna';
-export const GPT_IMAGE_MODEL = 'dall-e-3';
+export const NANO_BANANA_3_IMAGE_MODEL = 'gemini-3-pro-image-preview';
 
 export const MAX_AI_REQUESTS_PER_DAY = 5;
 export const GENERAL_TEXT_INSTRUCTIONS = 'Generate a response with a focus on being helpful and succinct.';

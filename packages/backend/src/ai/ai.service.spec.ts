@@ -5,7 +5,7 @@ import path from 'path';
 import { ResilientOpenAIClient } from '../lib/resilientOpenAIClient';
 import { AIService } from './ai.service';
 import type { MessageWithName } from '../shared/models/message/message-with-name';
-import { MOONBEAM_SLACK_ID } from './ai.constants';
+import { MOONBEAM_SLACK_ID, NANO_BANANA_3_IMAGE_MODEL } from './ai.constants';
 
 const buildAiService = (): AIService => {
   const ai = new AIService();
@@ -159,7 +159,12 @@ describe('AIService', () => {
 
       await aiService.generateImage('U1', 'T1', 'C1', 'draw cat');
 
-      expect(generateContentSpy).toHaveBeenCalled();
+      expect(generateContentSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          model: NANO_BANANA_3_IMAGE_MODEL,
+          contents: 'draw cat',
+        }),
+      );
       expect(diskSpy).toHaveBeenCalled();
       expect(sendSpy).toHaveBeenCalledWith('https://muzzle.lol/image.png', 'U1', 'T1', 'C1', 'draw cat');
     });
