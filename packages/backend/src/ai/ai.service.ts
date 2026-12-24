@@ -585,8 +585,20 @@ export class AIService {
         },
       );
       if (!lastChar) return;
-      await reply.stop(/[.!?]/.test(lastChar) ? undefined : { markdown_text: '.' });
+      const completed = await reply.stop(/[.!?]/.test(lastChar) ? undefined : { markdown_text: '.' });
       stream.finished = true;
+      if (!channelId.startsWith('D')) {
+        const replyTs = completed.ts ?? completed.message?.ts;
+        if (replyTs && replyTs !== threadTs) {
+          await this.webService
+            .broadcastThreadReply(channelId, replyTs)
+            .catch((error) =>
+              logError(this.aiServiceLogger, 'Failed to broadcast Moonbeam reply', error, { channelId, replyTs }),
+            );
+        } else {
+          this.aiServiceLogger.warn('Missing Moonbeam reply timestamp for broadcast', { channelId, threadTs });
+        }
+      }
       await this.redis.setHasParticipated(channelId, teamId);
     } catch (e) {
       if (stream.appendAttempted && !stream.finished) {

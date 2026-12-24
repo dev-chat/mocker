@@ -47,6 +47,11 @@ export class WebService {
     }
   }
 
+  public async broadcastThreadReply(channel: string, ts: string): Promise<void> {
+    // Moonbeam streams have no attachments. Omit text and blocks to preserve Slack's rendered reply.
+    await this.web.chat.update({ channel, ts, reply_broadcast: true, attachments: [] });
+  }
+
   public createReplyStream(channel: string, threadTs: string, teamId: string, userId: string) {
     return this.web.chatStream({
       channel,

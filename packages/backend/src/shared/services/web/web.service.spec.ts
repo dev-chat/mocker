@@ -38,6 +38,17 @@ describe('WebService', () => {
       return client;
     };
 
+    it('broadcasts the existing reply without replacing its streamed text or blocks', async () => {
+      const update = vi.spyOn(setup().chat, 'update').mockResolvedValue({ ok: true });
+      await webService.broadcastThreadReply('C1', '101.2');
+      expect(update).toHaveBeenCalledExactlyOnceWith({
+        channel: 'C1',
+        ts: '101.2',
+        reply_broadcast: true,
+        attachments: [],
+      });
+    });
+
     it('sets and clears loading messages in the same thread', async () => {
       const setStatus = vi.spyOn(setup().assistant.threads, 'setStatus').mockResolvedValue({ ok: true });
       await webService.setThreadStatus('C1', '100.1', 'is thinking…');
