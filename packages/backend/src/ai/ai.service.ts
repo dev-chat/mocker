@@ -19,6 +19,7 @@ import {
   REDPLOY_MOONBEAM_TEXT_PROMPT,
   MOONBEAM_SLACK_ID,
   GPT_MODEL,
+  NANO_BANANA_3_IMAGE_MODEL,
 } from './ai.constants';
 import { logError } from '../shared/logger/error-logging';
 import { logger } from '../shared/logger/logger';
@@ -322,7 +323,7 @@ export class AIService {
     await this.redis.setDailyRequests(userId, teamId);
     return this.gemini.models
       .generateContent({
-        model: 'gemini-3-pro-image-preview',
+        model: NANO_BANANA_3_IMAGE_MODEL,
         contents: text,
         config: {
           candidateCount: 1,
