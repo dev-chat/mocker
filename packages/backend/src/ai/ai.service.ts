@@ -512,6 +512,7 @@ export class AIService {
     taggedMessage: string,
     userId: string,
     threadTs: string,
+    isThreadReply = false,
   ): Promise<void> {
     this.aiServiceLogger.info('Starting Moonbeam participation flow', {
       teamId,
@@ -529,6 +530,7 @@ export class AIService {
       const historyMessages = await this.historyService.getHistoryWithOptions({
         teamId,
         channelId,
+        threadTs: isThreadReply ? threadTs : undefined,
         maxMessages: 200,
         timeWindowMinutes: 120,
       });
@@ -789,6 +791,7 @@ export class AIService {
           request.event.text,
           request.event.user,
           request.event.thread_ts ?? request.event.ts,
+          !!request.event.thread_ts,
         );
       }
     }

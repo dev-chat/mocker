@@ -19,6 +19,9 @@ export class Message {
   @Column({ default: 'NOT_AVAILABLE' })
   public channel!: string;
 
+  @Column({ nullable: true })
+  public threadTs?: string;
+
   @Column('text')
   public message!: string;
 

@@ -10,6 +10,7 @@ import { logger } from '../logger/logger';
 export interface HistoryOptions {
   teamId: string;
   channelId: string;
+  threadTs?: string;
   maxMessages?: number;
   timeWindowMinutes?: number;
   excludeUserId?: number;
@@ -35,6 +36,7 @@ export class HistoryPersistenceService {
     }
     const message = new Message();
     message.channel = request.event.channel || request.event.item.channel;
+    message.threadTs = request.event.thread_ts || request.event.ts;
     message.teamId = request.team_id;
     message.userId = user;
     message.message = request.event.text;
@@ -121,16 +123,26 @@ export class HistoryPersistenceService {
    * allowing Moonbeam to see its own prior messages for conversational continuity.
    */
   async getHistoryWithOptions(options: HistoryOptions): Promise<MessageWithName[]> {
-    const { teamId, channelId, maxMessages = 200, timeWindowMinutes = 120, excludeUserId } = options;
+    const { teamId, channelId, threadTs, maxMessages = 200, timeWindowMinutes = 120, excludeUserId } = options;
 
     const userFilter = excludeUserId !== undefined ? `AND message.userIdId != ${excludeUserId}` : '';
+    const threadFilter = threadTs ? 'AND message.threadTs = ?' : '';
+    const params: (string | number)[] = [teamId, channelId];
+    if (threadTs) {
+      params.push(threadTs);
+    }
+    params.push(maxMessages, teamId, channelId);
+    if (threadTs) {
+      params.push(threadTs);
+    }
+    params.push(timeWindowMinutes);
 
     const query = `
     (
       SELECT message.*, slack_user.name, slack_user.slackId
       FROM message
       INNER JOIN slack_user ON slack_user.id=message.userIdId
-      WHERE message.teamId=? AND message.channel=? AND message.message != '' ${userFilter}
+      WHERE message.teamId=? AND message.channel=? ${threadFilter} AND message.message != '' ${userFilter}
       ORDER BY message.createdAt DESC
       LIMIT ?
     )
@@ -139,17 +151,18 @@ export class HistoryPersistenceService {
       SELECT message.*, slack_user.name, slack_user.slackId
       FROM message
       INNER JOIN slack_user ON slack_user.id=message.userIdId
-      WHERE message.teamId=? AND message.channel=? AND message.message != '' ${userFilter}
+      WHERE message.teamId=? AND message.channel=? ${threadFilter} AND message.message != '' ${userFilter}
         AND createdAt >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
       ORDER BY createdAt DESC
     ) ORDER BY createdAt ASC;`;
 
     return getRepository(Message)
-      .query(query, [teamId, channelId, maxMessages, teamId, channelId, timeWindowMinutes])
+      .query(query, params)
       .catch((e) => {
         logError(this.logger, 'Failed to retrieve message history with options', e, {
           teamId,
           channelId,
+          threadTs,
           maxMessages,
           timeWindowMinutes,
           excludeUserId,

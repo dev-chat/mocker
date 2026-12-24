@@ -41,12 +41,18 @@ describe('HistoryPersistenceService', () => {
 
     const out = await service.logHistory({
       team_id: 'T1',
-      event: { type: 'message', user: 'U1', channel: 'C1', text: 'hello' },
+      event: { type: 'message', user: 'U1', channel: 'C1', ts: '101.1', text: 'hello' },
     } as EventRequest);
 
     expect(findOne).toHaveBeenCalledWith({ where: { slackId: 'U1', teamId: 'T1' } });
     expect(insert).toHaveBeenCalledWith(
-      expect.objectContaining({ channel: 'C1', teamId: 'T1', message: 'hello', userId: { id: 10, slackId: 'U1' } }),
+      expect.objectContaining({
+        channel: 'C1',
+        threadTs: '101.1',
+        teamId: 'T1',
+        message: 'hello',
+        userId: { id: 10, slackId: 'U1' },
+      }),
     );
     expect(out).toEqual({ identifiers: [{ id: 1 }] });
   });
@@ -57,7 +63,7 @@ describe('HistoryPersistenceService', () => {
 
     await service.logHistory({
       team_id: 'T1',
-      event: { type: 'message', user: 'U1', item: { channel: 'C9' }, text: 'hello' },
+      event: { type: 'message', user: 'U1', item: { channel: 'C9' }, ts: '101.1', text: 'hello' },
     } as EventRequest);
 
     expect(insert).toHaveBeenCalledWith(expect.objectContaining({ channel: 'C9' }));
@@ -87,6 +93,22 @@ describe('HistoryPersistenceService', () => {
 
     await service.getHistoryWithOptions({ teamId: 'T1', channelId: 'C1' });
     expect(query).toHaveBeenCalledWith(expect.stringContaining('LIMIT ?'), ['T1', 'C1', 200, 'T1', 'C1', 120]);
+
+    await service.getHistoryWithOptions({
+      teamId: 'T1',
+      channelId: 'C1',
+      threadTs: '100.1',
+    });
+    expect(query).toHaveBeenLastCalledWith(expect.stringContaining('message.threadTs = ?'), [
+      'T1',
+      'C1',
+      '100.1',
+      200,
+      'T1',
+      'C1',
+      '100.1',
+      120,
+    ]);
 
     await service.getHistoryWithOptions({
       teamId: 'T1',
