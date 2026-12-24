@@ -511,6 +511,7 @@ export class AIService {
     taggedMessage: string,
     userId: string,
     threadTs: string,
+    channelType?: string,
   ): Promise<void> {
     this.aiServiceLogger.info('Starting Moonbeam participation flow', {
       teamId,
@@ -587,7 +588,9 @@ export class AIService {
       if (!lastChar) return;
       const completed = await reply.stop(/[.!?]/.test(lastChar) ? undefined : { markdown_text: '.' });
       stream.finished = true;
-      if (!channelId.startsWith('D')) {
+      // G-prefixed IDs can identify either a private channel or a group DM.
+      const isChannel = channelType ? channelType === 'channel' || channelType === 'group' : channelId.startsWith('C');
+      if (isChannel) {
         const replyTs = completed.ts ?? completed.message?.ts;
         if (replyTs && replyTs !== threadTs) {
           await this.webService
@@ -800,6 +803,7 @@ export class AIService {
           request.event.text,
           request.event.user,
           request.event.thread_ts ?? request.event.ts,
+          request.event.channel_type,
         );
       }
     }

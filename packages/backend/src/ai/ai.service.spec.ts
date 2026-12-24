@@ -388,6 +388,7 @@ describe('AIService', () => {
           channel: 'C1',
           ts: '101.1',
           thread_ts: threadTs,
+          channel_type: 'channel',
           text: `<@${MOONBEAM_SLACK_ID}> hello`,
         },
       } as never);
@@ -398,6 +399,7 @@ describe('AIService', () => {
         `<@${MOONBEAM_SLACK_ID}> hello`,
         'U1',
         threadTs ?? '101.1',
+        'channel',
       );
     });
 
@@ -668,6 +670,27 @@ describe('AIService', () => {
       expect(aiService.webService.broadcastThreadReply).toHaveBeenCalledExactlyOnceWith('C1', '102.3');
       expect(stop).toHaveBeenCalledOnce();
       expect(aiService.redis.setHasParticipated).toHaveBeenCalledWith('C1', 'T1');
+    });
+
+    it.each([
+      ['G1', 'mpim', 0],
+      ['G1', 'group', 1],
+      ['G1', undefined, 0],
+      ['D1', 'im', 0],
+      ['C1', 'channel', 1],
+    ] as const)('routes %s (%s) to the thread with %s broadcasts', async (channel, channelType, broadcasts) => {
+      vi.mocked(aiService.slackService.containsTag).mockReturnValue(true);
+      vi.mocked(aiService.slackService.isUserMentioned).mockReturnValue(true);
+      create.mockResolvedValue([
+        { type: 'response.output_text.delta', delta: 'hello' },
+        { type: 'response.completed', response: {} },
+      ]);
+      await aiService.handle({
+        team_id: 'T1',
+        event: { channel, channel_type: channelType, user: 'U1', ts: '100.1', text: `<@${MOONBEAM_SLACK_ID}> hi` },
+      } as never);
+      expect(stop).toHaveBeenCalledOnce();
+      expect(aiService.webService.broadcastThreadReply).toHaveBeenCalledTimes(broadcasts);
     });
 
     it.each([
